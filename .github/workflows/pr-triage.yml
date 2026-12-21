@@ -1,0 +1,120 @@
+name: PR Triage
+
+# Dependabot pull requests:
+#   - micro (patch) and minor updates are approved and queued for merge once required checks pass.
+#   - major updates request a review from the xlate/xlate-admin team.
+# Pull requests from anyone else request a review from the xlate/xlate-admin team.
+#
+# This runs on pull_request_target so the token has write access to pull requests, including
+# for Dependabot PRs and forks. It never checks out or executes pull request code; it only reads
+# PR metadata and calls the GitHub CLI.
+
+on:
+  pull_request_target:
+    types:
+      - opened
+      - synchronize
+      - reopened
+
+permissions: {}
+
+jobs:
+  dependabot:
+    name: Dependabot update
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Fetch Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@v3.1.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          # The PR may have been manually rebased by an admin
+          skip-commit-verification: true
+
+      # Only an explicit patch or minor update is approved. An unknown or empty update type falls
+      # through to the review request below.
+      - name: Read existing approval and auto-merge state
+        id: state
+        if: contains(fromJSON('["version-update:semver-patch","version-update:semver-minor"]'), steps.metadata.outputs.update-type)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          # The bot login appears as "github-actions" or "github-actions[bot]" depending on the API.
+          read -r approved auto < <(
+            gh pr view "$PR_URL" --json reviews,autoMergeRequest \
+              --jq '[
+                ([.reviews[] | select((.author.login | test("^github-actions(\\[bot\\])?$")) and .state == "APPROVED")] | length > 0),
+                (.autoMergeRequest != null)
+              ] | @tsv')
+          echo "approved=$approved" >> "$GITHUB_OUTPUT"
+          echo "auto_merge=$auto" >> "$GITHUB_OUTPUT"
+
+      - name: Approve micro or minor update
+        if: steps.state.outputs.approved == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+        run: |
+          echo "Approving $PR_URL ($UPDATE_TYPE)"
+          gh pr review "$PR_URL" --approve
+
+      - name: Enable auto-merge for micro or minor update
+        if: steps.state.outputs.auto_merge == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: gh pr merge "$PR_URL" --auto --squash
+
+      # GITHUB_TOKEN cannot see the xlate-admin team, so the review request uses the app's token.
+      - name: Create GitHub App token
+        id: app
+        if: ${{ !contains(fromJSON('["version-update:semver-patch","version-update:semver-minor"]'), steps.metadata.outputs.update-type) }}
+        uses: actions/create-github-app-token@v3.5.0
+        with:
+          app-id: ${{ secrets.PR_TRIAGE_APP_ID }}
+          private-key: ${{ secrets.PR_TRIAGE_APP_PRIVATE_KEY }}
+
+      - name: Request review for major or unknown update
+        if: ${{ !contains(fromJSON('["version-update:semver-patch","version-update:semver-minor"]'), steps.metadata.outputs.update-type) }}
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+        run: |
+          echo "Requesting review for $PR_URL ($UPDATE_TYPE)"
+          gh pr edit "$PR_URL" --add-reviewer xlate/xlate-admin
+
+  review:
+    name: Request review
+    # Runs for every PR except same-repo Dependabot PRs. Those are handled by the dependabot job,
+    # while Dependabot PRs from forks run here so they still get a review request.
+    if: >-
+      github.event.pull_request.user.login != 'dependabot[bot]' ||
+      github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+
+    steps:
+      # GITHUB_TOKEN cannot see the xlate-admin team, so the review request uses the app's token.
+      - name: Create GitHub App token
+        id: app
+        uses: actions/create-github-app-token@v3.5.0
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+      - name: Request review from xlate-admin team
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: gh pr edit "$PR_URL" --add-reviewer xlate/xlate-admin
